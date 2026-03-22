@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+logs/
+data/
+final_model.pt
+final_model.int8.ptz
+*.bin
+*.tmp
+
