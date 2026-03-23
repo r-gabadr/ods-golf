@@ -67,7 +67,11 @@ class Hyperparameters:
     model_dim = int(os.environ.get("MODEL_DIM", 512))
     num_heads = int(os.environ.get("NUM_HEADS", 8))
     mlp_mult = int(os.environ.get("MLP_MULT", 2))
+    mlp_kind = os.environ.get("MLP_KIND", "relu2").lower()
     tie_embeddings = bool(int(os.environ.get("TIE_EMBEDDINGS", "1")))
+    bigram_hash_buckets = int(os.environ.get("BIGRAM_HASH_BUCKETS", 0))
+    bigram_hash_scale_init = float(os.environ.get("BIGRAM_HASH_SCALE_INIT", 1.0))
+    bigram_hash_init_std = float(os.environ.get("BIGRAM_HASH_INIT_STD", 0.005))
     spectral_mixer = bool(int(os.environ.get("SPECTRAL_MIXER", "0")))
     spectral_impl = os.environ.get("SPECTRAL_IMPL", "complex").lower()
     spectral_modes = int(os.environ.get("SPECTRAL_MODES", 16))
@@ -83,6 +87,7 @@ class Hyperparameters:
     embed_lr = float(os.environ.get("EMBED_LR", 0.6))
     head_lr = float(os.environ.get("HEAD_LR", 0.008))
     tied_embed_lr = float(os.environ.get("TIED_EMBED_LR", 0.05))
+    bigram_hash_lr = float(os.environ.get("BIGRAM_HASH_LR", os.environ.get("TIED_EMBED_LR", 0.05)))
     tied_embed_init_std = float(os.environ.get("TIED_EMBED_INIT_STD", 0.005))
     matrix_lr = float(os.environ.get("MATRIX_LR", 0.04))
     scalar_lr = float(os.environ.get("SCALAR_LR", 0.04))
@@ -94,6 +99,12 @@ class Hyperparameters:
     beta2 = float(os.environ.get("BETA2", 0.95))
     adam_eps = float(os.environ.get("ADAM_EPS", 1e-8))
     grad_clip_norm = float(os.environ.get("GRAD_CLIP_NORM", 0.0))
+    lr_auto_scale = bool(int(os.environ.get("LR_AUTO_SCALE", "1")))
+    lr_scale_ref_model_dim = int(os.environ.get("LR_SCALE_REF_MODEL_DIM", 128))
+    lr_scale_ref_num_layers = int(os.environ.get("LR_SCALE_REF_NUM_LAYERS", 4))
+    lr_scale_power = float(os.environ.get("LR_SCALE_POWER", 0.5))
+    lr_scale_min = float(os.environ.get("LR_SCALE_MIN", 0.25))
+    lr_scale_max = float(os.environ.get("LR_SCALE_MAX", 1.0))
 
 # -----------------------------
 # MUON OPTIMIZER 
@@ -689,17 +700,56 @@ class CausalSelfAttention(nn.Module):
 
 
 class MLP(nn.Module):
-    # relu^2 MLP from the original modded-nanogpt setup
-    def __init__(self, dim: int, mlp_mult: int):
+    # Small-model MLP with optional SwiGLU variant under a matched parameter budget.
+    def __init__(self, dim: int, mlp_mult: int, mlp_kind: str):
         super().__init__()
-        hidden = mlp_mult * dim
-        self.fc = CastedLinear(dim, hidden, bias=False)
-        self.proj = CastedLinear(hidden, dim, bias=False)
+        self.mlp_kind = mlp_kind
+        if mlp_kind == "relu2":
+            hidden = mlp_mult * dim
+            self.fc = CastedLinear(dim, hidden, bias=False)
+            self.fc_gate = None
+            self.proj = CastedLinear(hidden, dim, bias=False)
+        elif mlp_kind == "swiglu":
+            # Match the relu2 parameter budget: 3 * dim * hidden ~= 2 * dim * (mlp_mult * dim)
+            hidden = max(1, (2 * mlp_mult * dim) // 3)
+            self.fc = CastedLinear(dim, hidden, bias=False)
+            self.fc_gate = CastedLinear(dim, hidden, bias=False)
+            self.proj = CastedLinear(hidden, dim, bias=False)
+        else:
+            raise ValueError(f"unknown mlp_kind={mlp_kind}")
         self.proj._zero_init = True
 
     def forward(self, x: Tensor) -> Tensor:
-        x = torch.relu(self.fc(x))
-        return self.proj(x.square())
+        if self.mlp_kind == "relu2":
+            x = torch.relu(self.fc(x))
+            return self.proj(x.square())
+        if self.fc_gate is None:
+            raise RuntimeError("fc_gate is required for swiglu")
+        return self.proj(F.silu(self.fc_gate(x)) * self.fc(x))
+
+
+class BigramHashEmbedding(nn.Module):
+    # Lightweight hashed bigram feature path added directly into the token stream.
+    def __init__(self, vocab_size: int, num_buckets: int, dim: int, scale_init: float, init_std: float):
+        super().__init__()
+        if num_buckets <= 0:
+            raise ValueError(f"num_buckets must be positive, got {num_buckets}")
+        self.vocab_size = vocab_size
+        self.num_buckets = num_buckets
+        self.emb = nn.Embedding(num_buckets, dim)
+        self.scale = nn.Parameter(torch.tensor(scale_init, dtype=torch.float32))
+        nn.init.normal_(self.emb.weight, mean=0.0, std=init_std)
+
+    def _hash_ids(self, input_ids: Tensor) -> Tensor:
+        prev = torch.empty_like(input_ids)
+        prev[:, 0] = self.vocab_size
+        prev[:, 1:] = input_ids[:, :-1]
+        return (prev * (self.vocab_size + 1) + input_ids).remainder(self.num_buckets)
+
+    def forward(self, input_ids: Tensor) -> Tensor:
+        bigram_ids = self._hash_ids(input_ids)
+        out = self.emb(bigram_ids)
+        return self.scale.to(dtype=out.dtype) * out
 
 
 class SpectralMix1D(nn.Module):
@@ -798,6 +848,7 @@ class Block(nn.Module):
         num_heads: int,
         num_kv_heads: int,
         mlp_mult: int,
+        mlp_kind: str,
         spectral_mixer: bool,
         spectral_impl: str,
         spectral_modes: int,
@@ -827,7 +878,7 @@ class Block(nn.Module):
                 raise ValueError(f"unknown spectral_impl={spectral_impl}")
         else:
             self.spectral = None
-        self.mlp = MLP(dim, mlp_mult)
+        self.mlp = MLP(dim, mlp_mult, mlp_kind)
         self.attn_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
         self.spectral_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32)) if self.spectral is not None else None
         self.mlp_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
@@ -854,6 +905,7 @@ class GPT(nn.Module):
         num_heads: int,
         num_kv_heads: int,
         mlp_mult: int,
+        mlp_kind: str,
         num_unique_layers: int,
         spectral_mixer: bool,
         spectral_impl: str,
@@ -866,6 +918,9 @@ class GPT(nn.Module):
         logit_softcap: float,
         rope_base: float,
         qk_gain_init: float,
+        bigram_hash_buckets: int,
+        bigram_hash_scale_init: float,
+        bigram_hash_init_std: float,
     ):
         super().__init__()
         if logit_softcap <= 0.0:
@@ -874,6 +929,17 @@ class GPT(nn.Module):
         self.tied_embed_init_std = tied_embed_init_std
         self.logit_softcap = logit_softcap
         self.tok_emb = nn.Embedding(vocab_size, model_dim)
+        self.bigram_hash = (
+            BigramHashEmbedding(
+                vocab_size=vocab_size,
+                num_buckets=bigram_hash_buckets,
+                dim=model_dim,
+                scale_init=bigram_hash_scale_init,
+                init_std=bigram_hash_init_std,
+            )
+            if bigram_hash_buckets > 0
+            else None
+        )
         if num_unique_layers <= 0:
             num_unique_layers = num_layers
         if num_unique_layers > num_layers:
@@ -894,6 +960,7 @@ class GPT(nn.Module):
                     num_heads,
                     num_kv_heads,
                     mlp_mult,
+                    mlp_kind,
                     spectral_mixer,
                     spectral_impl,
                     spectral_modes,
@@ -924,6 +991,8 @@ class GPT(nn.Module):
 
     def forward(self, input_ids: Tensor, target_ids: Tensor) -> Tensor:
         x = self.tok_emb(input_ids)
+        if self.bigram_hash is not None:
+            x = x + self.bigram_hash(input_ids).to(dtype=x.dtype)
         x = F.rms_norm(x, (x.size(-1),))
         x0 = x
         skips: list[Tensor] = []
@@ -950,6 +1019,8 @@ class GPT(nn.Module):
 
     def forward_logits(self, input_ids: Tensor) -> Tensor:
         x = self.tok_emb(input_ids)
+        if self.bigram_hash is not None:
+            x = x + self.bigram_hash(input_ids).to(dtype=x.dtype)
         x = F.rms_norm(x, (x.size(-1),))
         x0 = x
         skips: list[Tensor] = []
@@ -1078,6 +1149,7 @@ def main() -> None:
         num_heads=args.num_heads,
         num_kv_heads=args.num_kv_heads,
         mlp_mult=args.mlp_mult,
+        mlp_kind=args.mlp_kind,
         num_unique_layers=args.num_unique_layers,
         spectral_mixer=args.spectral_mixer,
         spectral_impl=args.spectral_impl,
@@ -1090,6 +1162,9 @@ def main() -> None:
         logit_softcap=args.logit_softcap,
         rope_base=args.rope_base,
         qk_gain_init=args.qk_gain_init,
+        bigram_hash_buckets=args.bigram_hash_buckets,
+        bigram_hash_scale_init=args.bigram_hash_scale_init,
+        bigram_hash_init_std=args.bigram_hash_init_std,
     ).to(device).bfloat16()
     for module in base_model.modules():
         if isinstance(module, CastedLinear):
@@ -1117,22 +1192,46 @@ def main() -> None:
     if base_model.skip_weights.numel() > 0:
         scalar_params.append(base_model.skip_weights)
     token_lr = args.tied_embed_lr if args.tie_embeddings else args.embed_lr
+    lr_scale = 1.0
+    if args.lr_auto_scale:
+        ref_budget = max(args.lr_scale_ref_model_dim * args.lr_scale_ref_num_layers, 1)
+        cur_budget = max(args.model_dim * args.num_layers, 1)
+        lr_scale = (ref_budget / cur_budget) ** args.lr_scale_power
+        lr_scale = min(max(lr_scale, args.lr_scale_min), args.lr_scale_max)
+
+    scaled_token_lr = token_lr * lr_scale
+    scaled_bigram_hash_lr = args.bigram_hash_lr * lr_scale
+    scaled_head_lr = args.head_lr * lr_scale
+    scaled_matrix_lr = args.matrix_lr * lr_scale
+    scaled_scalar_lr = args.scalar_lr * lr_scale
+
+    token_param_groups = [{"params": [base_model.tok_emb.weight], "lr": scaled_token_lr, "base_lr": scaled_token_lr}]
+    if base_model.bigram_hash is not None:
+        token_param_groups.append(
+            {
+                "params": [base_model.bigram_hash.emb.weight],
+                "lr": scaled_bigram_hash_lr,
+                "base_lr": scaled_bigram_hash_lr,
+            }
+        )
     optimizer_tok = torch.optim.Adam(
-        [{"params": [base_model.tok_emb.weight], "lr": token_lr, "base_lr": token_lr}],
+        token_param_groups,
         betas=(args.beta1, args.beta2),
         eps=args.adam_eps,
         fused=True,
     )
+    if base_model.bigram_hash is not None:
+        scalar_params.append(base_model.bigram_hash.scale)
     optimizer_muon = Muon(
         matrix_params,
-        lr=args.matrix_lr,
+        lr=scaled_matrix_lr,
         momentum=args.muon_momentum,
         backend_steps=args.muon_backend_steps,
     )
     for group in optimizer_muon.param_groups:
-        group["base_lr"] = args.matrix_lr
+        group["base_lr"] = scaled_matrix_lr
     optimizer_scalar = torch.optim.Adam(
-        [{"params": scalar_params, "lr": args.scalar_lr, "base_lr": args.scalar_lr}],
+        [{"params": scalar_params, "lr": scaled_scalar_lr, "base_lr": scaled_scalar_lr}],
         betas=(args.beta1, args.beta2),
         eps=args.adam_eps,
         fused=True,
@@ -1140,7 +1239,7 @@ def main() -> None:
     optimizers: list[torch.optim.Optimizer] = [optimizer_tok, optimizer_muon, optimizer_scalar]
     if base_model.lm_head is not None:
         optimizer_head = torch.optim.Adam(
-            [{"params": [base_model.lm_head.weight], "lr": args.head_lr, "base_lr": args.head_lr}],
+            [{"params": [base_model.lm_head.weight], "lr": scaled_head_lr, "base_lr": scaled_head_lr}],
             betas=(args.beta1, args.beta2),
             eps=args.adam_eps,
             fused=True,
@@ -1150,17 +1249,27 @@ def main() -> None:
     n_params = sum(p.numel() for p in base_model.parameters())
     log0(f"model_params:{n_params}")
     log0(f"unique_layers:{base_model.num_unique_layers}/{base_model.num_layers}")
+    log0(f"mlp_kind:{args.mlp_kind} mlp_mult:{args.mlp_mult}")
     log0(
         f"spectral_mixer:{args.spectral_mixer} impl:{args.spectral_impl} modes:{args.spectral_modes} "
         f"groups:{args.spectral_groups} softshrink:{args.spectral_softshrink}"
+    )
+    log0(
+        f"bigram_hash:{args.bigram_hash_buckets > 0} buckets:{args.bigram_hash_buckets} "
+        f"scale_init:{args.bigram_hash_scale_init}"
     )
     log0(f"world_size:{world_size} grad_accum_steps:{grad_accum_steps}")
     log0("sdp_backends:cudnn=False flash=True mem_efficient=False math=False")
     log0(f"attention_mode:gqa num_heads:{args.num_heads} num_kv_heads:{args.num_kv_heads}")
     log0(
-        f"tie_embeddings:{args.tie_embeddings} embed_lr:{token_lr} "
-        f"head_lr:{args.head_lr if base_model.lm_head is not None else 0.0} "
-        f"matrix_lr:{args.matrix_lr} scalar_lr:{args.scalar_lr}"
+        f"lr_auto_scale:{args.lr_auto_scale} factor:{lr_scale:.4f} "
+        f"ref_dim:{args.lr_scale_ref_model_dim} ref_layers:{args.lr_scale_ref_num_layers}"
+    )
+    log0(
+        f"tie_embeddings:{args.tie_embeddings} embed_lr:{scaled_token_lr} "
+        f"bigram_hash_lr:{scaled_bigram_hash_lr if base_model.bigram_hash is not None else 0.0} "
+        f"head_lr:{scaled_head_lr if base_model.lm_head is not None else 0.0} "
+        f"matrix_lr:{scaled_matrix_lr} scalar_lr:{scaled_scalar_lr}"
     )
     log0(
         f"train_batch_tokens:{args.train_batch_tokens} train_seq_len:{args.train_seq_len} "
